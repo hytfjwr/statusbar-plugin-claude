@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # The job name is the required status check of the main branch; keep it stable.
+  build:
+    # macos-26 can run test binaries built for the package's macOS 26 deployment target.
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Select Xcode
+        # The newest Xcode 26 on the macos-26 image, the toolchain StatusBar and StatusBarKit
+        # build with. The image has no Xcode_26.app alias; bump this when the image drops 26.6.
+        run: sudo xcode-select -s /Applications/Xcode_26.6.app/Contents/Developer
+
+      - name: Show toolchain versions
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Build
+        run: make build
+
+      - name: Test
+        # Plugins without a test target skip this step, so every plugin can share this file.
+        # --build-system native matches `make build` (see SWIFT_BUILD_FLAGS in the Makefile).
+        # pipefail: a failing `swift package describe` must fail the step, not read as "no tests".
+        shell: bash
+        run: |
+          set -o pipefail
+          has_tests="$(swift package describe --type json | jq 'any(.targets[]; .type == "test")')"
+          case "$has_tests" in
+            true) swift test --build-system native ;;
+            false) echo "No test target. Skipping swift test." ;;
+            *) echo "::error::Could not tell whether the package has tests: '$has_tests'"; exit 1 ;;
+          esac
