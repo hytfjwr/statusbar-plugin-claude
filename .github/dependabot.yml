@@ -11,5 +11,8 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    groups:
+      actions:
+        patterns: ["*"]
     reviewers:
       - "hytfjwr"

@@ -13,47 +13,103 @@ on:
           - major
 
 permissions:
-  contents: write
+  contents: read
+
+# Two runs would compute the same next version and race on its tag.
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 jobs:
   release:
-    runs-on: macos-15
+    runs-on: macos-26
+    timeout-minutes: 30
+    permissions:
+      contents: write # create the tag and the release
+      id-token: write # sign the build provenance attestation
+      attestations: write # store the attestation
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # The full history brings the tags the next version is computed from.
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Select Xcode
-        run: sudo xcode-select -s /Applications/Xcode_26.0.app/Contents/Developer
+        # The newest Xcode 26 on the macos-26 image, the toolchain StatusBar and StatusBarKit
+        # build with. The image has no Xcode_26.app alias; bump this when the image drops 26.6.
+        run: sudo xcode-select -s /Applications/Xcode_26.6.app/Contents/Developer
+
+      - name: Show toolchain versions
+        run: |
+          xcodebuild -version
+          swift --version
 
       - name: Calculate next version
         id: version
+        env:
+          BUMP: ${{ inputs.bump }}
         run: |
           LATEST=$(git tag -l 'v*' --sort=-v:refname | head -1)
           if [ -z "$LATEST" ]; then
             LATEST="v0.0.0"
           fi
           IFS='.' read -r MAJOR MINOR PATCH <<< "${LATEST#v}"
-          case "${{ github.event.inputs.bump }}" in
+          case "$BUMP" in
             major) MAJOR=$((MAJOR + 1)); MINOR=0; PATCH=0 ;;
             minor) MINOR=$((MINOR + 1)); PATCH=0 ;;
             patch) PATCH=$((PATCH + 1)) ;;
+            *) echo "::error::Unknown bump type: $BUMP"; exit 1 ;;
           esac
+          echo "Previous tag: $LATEST"
+          echo "Next version: ${MAJOR}.${MINOR}.${PATCH}"
           echo "tag=v${MAJOR}.${MINOR}.${PATCH}" >> "$GITHUB_OUTPUT"
           echo "version=${MAJOR}.${MINOR}.${PATCH}" >> "$GITHUB_OUTPUT"
 
       - name: Build & Package
-        run: make package VERSION="${{ steps.version.outputs.version }}"
+        id: package
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          make package VERSION="$VERSION"
+          echo "zip=$(make -s print-bundle-name).statusplugin.zip" >> "$GITHUB_OUTPUT"
 
-      - name: Create tag and release
+      - name: Write SHA256SUMS
+        # Run inside the build directory so the file lists bare asset names.
+        working-directory: .build/release
+        env:
+          ZIP: ${{ steps.package.outputs.zip }}
+        run: |
+          shasum -a 256 "$ZIP" > SHA256SUMS
+          shasum -a 256 -c SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: .build/release/${{ steps.package.outputs.zip }}
+
+      - name: Create tag
+        # Tag only after the build succeeded, so a failed build leaves no tag behind.
+        # The API creates the tag, so the checkout does not need to keep push credentials.
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
         run: |
-          TAG="${{ steps.version.outputs.tag }}"
-          git tag "$TAG"
-          git push origin "$TAG"
-          BUNDLE_NAME=$(make -s -p | grep '^BUNDLE_NAME' | head -1 | cut -d= -f2 | tr -d ' ')
-          gh release create "$TAG" \
-            ".build/release/${BUNDLE_NAME}.statusplugin.zip" \
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" \
+            -f ref="refs/tags/$TAG" \
+            -f sha="$GITHUB_SHA"
+
+      - name: Create release
+        # Upload every asset in this one call, so the release is complete when it is published.
+        working-directory: .build/release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.version.outputs.tag }}
+          ZIP: ${{ steps.package.outputs.zip }}
+        run: |
+          gh release create "$TAG" "$ZIP" SHA256SUMS \
+            --verify-tag \
             --title "$TAG" \
             --generate-notes

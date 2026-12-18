@@ -9,7 +9,9 @@ PLUGIN_ID := $(shell sed -n 's/.*id: *"\([^"]*\)".*/\1/p' $(PLUGIN_SOURCE))
 ENTRY_SYMBOL := $(shell sed -n 's/.*@_cdecl("\([^"]*\)").*/\1/p' $(PLUGIN_SOURCE))
 
 VERSION ?= 0.1.0
-BUNDLE_NAME := $(shell echo $(PLUGIN_NAME) | tr 'A-Z' 'a-z')
+# Release asset and install directory name: $(BUNDLE_NAME).statusplugin(.zip).
+# StatusBar installs updates over the bundle of the same name, so never change it after the first release.
+BUNDLE_NAME := claudecodeplugin
 
 BUILD_DIR := .build/release
 BUNDLE_DIR := $(BUILD_DIR)/$(BUNDLE_NAME).statusplugin
@@ -17,11 +19,10 @@ DYLIB := $(BUILD_DIR)/lib$(PLUGIN_NAME).dylib
 ZIP_FILE := $(BUILD_DIR)/$(BUNDLE_NAME).statusplugin.zip
 PLUGINS_DIR := $(HOME)/.config/statusbar/plugins
 
-# Swift 6.4 defaults to the swiftbuild backend, which fails to link this dylib against the
-# StatusBarKit dylib ("can't link a dylib with itself") and puts products outside $(BUILD_DIR).
+# Swift 6.4's default build system has failed to link plugins against StatusBarKit; keep the native one.
 SWIFT_BUILD_FLAGS ?= --build-system native
 
-.PHONY: build bundle package dev clean
+.PHONY: build bundle package dev clean print-bundle-name
 
 build:
 	swift build -c release $(SWIFT_BUILD_FLAGS)
@@ -45,3 +46,7 @@ dev: bundle
 clean:
 	swift package clean
 	rm -rf $(BUILD_DIR)/$(BUNDLE_NAME).statusplugin $(ZIP_FILE)
+
+# The release workflow reads the asset name from here.
+print-bundle-name:
+	@echo $(BUNDLE_NAME)
