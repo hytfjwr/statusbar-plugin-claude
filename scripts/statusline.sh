@@ -113,9 +113,11 @@ refresh_usage() {
     token=$(access_token) || return
     [ -n "$token" ] || return
 
-    body=$(curl -sS -m 5 \
+    # The header goes in on stdin (printf is a builtin): on curl's command line the token
+    # would show in `ps` to every user on the machine.
+    body=$(printf 'Authorization: Bearer %s\n' "$token" | curl -sS -m 5 \
         -H "Content-Type: application/json" \
-        -H "Authorization: Bearer $token" \
+        -H @- \
         "$USAGE_URL" 2>/dev/null) || return
 
     # An in-band error body parses fine but carries none of the windows.
