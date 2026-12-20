@@ -19,6 +19,14 @@ DYLIB := $(BUILD_DIR)/lib$(PLUGIN_NAME).dylib
 ZIP_FILE := $(BUILD_DIR)/$(BUNDLE_NAME).statusplugin.zip
 PLUGINS_DIR := $(HOME)/.config/statusbar/plugins
 
+# Identity that signs plugin.dylib in the bundle: "-" signs ad hoc. The release workflow passes the
+# SHA-1 of the release certificate. `make package` runs `bundle`, which copies the dylib afresh,
+# so the signing lives here, after the copy: a signature added before `make package` would be lost.
+# The hardened runtime flag has no effect on a library (the host process's flags decide), but
+# notarization expects it on every Mach-O, so it costs nothing to set. The identifier is the
+# manifest id, so each plugin's signature names the plugin rather than the file name "plugin".
+SIGN_IDENTITY ?= -
+
 # Swift 6.4's default build system has failed to link plugins against StatusBarKit; keep the native one.
 SWIFT_BUILD_FLAGS ?= --build-system native
 
@@ -30,6 +38,7 @@ build:
 bundle: build
 	mkdir -p $(BUNDLE_DIR)
 	cp $(DYLIB) $(BUNDLE_DIR)/plugin.dylib
+	codesign --force --sign "$(SIGN_IDENTITY)" --identifier "$(PLUGIN_ID)" --timestamp=none --options runtime $(BUNDLE_DIR)/plugin.dylib
 	@echo '{\n  "id": "$(PLUGIN_ID)",\n  "name": "$(PLUGIN_NAME)",\n  "version": "$(VERSION)",\n  "statusBarKitVersion": "$(STATUSBARKIT_VERSION)",\n  "swiftVersion": "$(SWIFT_VERSION)",\n  "entrySymbol": "$(ENTRY_SYMBOL)"\n}' > $(BUNDLE_DIR)/manifest.json
 	@echo "Bundle created: $(BUNDLE_DIR)"
 

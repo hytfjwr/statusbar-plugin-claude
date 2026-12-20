@@ -15,6 +15,13 @@ on:
 permissions:
   contents: read
 
+env:
+  # The certificate that signs plugin.dylib. The SHA-1 must match the certificate in StatusBar's
+  # trusted list for official plugins; the import step refuses any other identity.
+  # A plugin made from this template that signs with its own certificate replaces both values.
+  SIGNING_CERTIFICATE_SHA1: 25F2829E44F7257E5A556082DFD719830AB22D50
+  SIGNING_CERTIFICATE_NAME: StatusBar Self-Signed
+
 # Two runs would compute the same next version and race on its tag.
 concurrency:
   group: release
@@ -28,6 +35,10 @@ jobs:
       contents: write # create the tag and the release
       id-token: write # sign the build provenance attestation
       attestations: write # store the attestation
+    env:
+      # Only whether the certificate is set, so the step conditions below can read it.
+      # The secrets themselves go to the import step alone.
+      HAS_SIGNING_CERT: ${{ secrets.SIGNING_CERTIFICATE_P12_BASE64 != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -66,13 +77,97 @@ jobs:
           echo "tag=v${MAJOR}.${MINOR}.${PATCH}" >> "$GITHUB_OUTPUT"
           echo "version=${MAJOR}.${MINOR}.${PATCH}" >> "$GITHUB_OUTPUT"
 
+      - name: Import signing certificate
+        if: env.HAS_SIGNING_CERT == 'true'
+        env:
+          SIGNING_CERTIFICATE_P12_BASE64: ${{ secrets.SIGNING_CERTIFICATE_P12_BASE64 }}
+          SIGNING_CERTIFICATE_PASSWORD: ${{ secrets.SIGNING_CERTIFICATE_PASSWORD }}
+        # Never enable `set -x` here: it would print the secrets.
+        run: |
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          keychain_password="$(uuidgen)"
+          p12="$RUNNER_TEMP/signing.p12"
+          trap 'rm -f "$p12"' EXIT
+          # Record the keychain before creating it, so the cleanup step finds a half-done import too.
+          echo "SIGNING_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
+
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+
+          printf '%s' "$SIGNING_CERTIFICATE_P12_BASE64" | base64 --decode > "$p12"
+          security import "$p12" -k "$keychain" -P "$SIGNING_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm -f "$p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain" > /dev/null
+
+          # Put the temporary keychain first, keeping the existing search list.
+          existing=()
+          while IFS= read -r line; do
+            line="${line#"${line%%[![:space:]]*}"}"
+            line="${line%\"}"
+            line="${line#\"}"
+            if [ -n "$line" ]; then
+              existing+=("$line")
+            fi
+          done < <(security list-keychains -d user)
+          security list-keychains -d user -s "$keychain" ${existing[@]+"${existing[@]}"}
+
+          # A self-signed certificate is not trusted, so list all identities, not only valid ones.
+          # The same identity can be listed twice (matching and valid sections), so dedupe by SHA-1.
+          identities="$(security find-identity -p codesigning "$keychain" | grep -E '^[[:space:]]*[0-9]+\) [0-9A-F]{40} ' | awk '{print $2}' | sort -u || true)"
+          if [ "$identities" != "$SIGNING_CERTIFICATE_SHA1" ]; then
+            echo "::error::The p12 must hold exactly the identity $SIGNING_CERTIFICATE_SHA1. Found: $(printf '%s' "${identities:-none}" | tr '\n' ' ')"
+            exit 1
+          fi
+          echo "SIGN_IDENTITY=$identities" >> "$GITHUB_ENV"
+          echo "Imported signing identity $identities"
+
+      - name: Note unsigned release
+        if: env.HAS_SIGNING_CERT != 'true'
+        run: echo "::notice::SIGNING_CERTIFICATE_P12_BASE64 is not set. plugin.dylib is signed ad hoc."
+
       - name: Build & Package
         id: package
+        # The Makefile signs plugin.dylib in the bundle before zipping it; "-" signs ad hoc.
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          make package VERSION="$VERSION"
+          make package VERSION="$VERSION" SIGN_IDENTITY="${SIGN_IDENTITY:--}"
           echo "zip=$(make -s print-bundle-name).statusplugin.zip" >> "$GITHUB_OUTPUT"
+
+      - name: Verify signature
+        # Check the copy inside the zip, the bytes users install.
+        env:
+          ZIP: .build/release/${{ steps.package.outputs.zip }}
+        run: |
+          dir="$RUNNER_TEMP/verify-signature"
+          rm -rf "$dir"
+          mkdir -p "$dir"
+          unzip -q "$ZIP" -d "$dir"
+          bundle="$(basename "$ZIP" .zip)"
+          dylib="$dir/$bundle/plugin.dylib"
+          codesign --verify --strict --verbose=2 "$dylib"
+          details="$(codesign -dvv "$dylib" 2>&1)"
+          grep -E '^(Identifier|Authority|Signature|TeamIdentifier)=|^CodeDirectory ' <<< "$details"
+          # The Makefile signs with the manifest id as the identifier.
+          id="$(jq -er .id "$dir/$bundle/manifest.json")"
+          if ! grep -qxF "Identifier=$id" <<< "$details"; then
+            echo "::error::plugin.dylib is not signed with the identifier $id."
+            exit 1
+          fi
+          if [ "$HAS_SIGNING_CERT" = 'true' ]; then
+            if ! grep -qxF "Authority=$SIGNING_CERTIFICATE_NAME" <<< "$details"; then
+              echo "::error::plugin.dylib is not signed by $SIGNING_CERTIFICATE_NAME."
+              exit 1
+            fi
+            # The designated requirement names the leaf certificate by its SHA-1.
+            leaf="$(printf '%s' "$SIGNING_CERTIFICATE_SHA1" | tr 'A-F' 'a-f')"
+            requirement="$(codesign -d -r- "$dylib" 2>&1)"
+            if ! grep -qF "certificate leaf = H\"$leaf\"" <<< "$requirement"; then
+              echo "::error::plugin.dylib is not signed with the certificate $SIGNING_CERTIFICATE_SHA1."
+              exit 1
+            fi
+          fi
 
       - name: Write SHA256SUMS
         # Run inside the build directory so the file lists bare asset names.
@@ -113,3 +208,10 @@ jobs:
             --verify-tag \
             --title "$TAG" \
             --generate-notes
+
+      - name: Remove temporary keychain
+        if: always()
+        run: |
+          if [ -n "${SIGNING_KEYCHAIN:-}" ] && [ -e "$SIGNING_KEYCHAIN" ]; then
+            security delete-keychain "$SIGNING_KEYCHAIN"
+          fi
