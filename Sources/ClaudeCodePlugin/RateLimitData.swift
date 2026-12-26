@@ -1,22 +1,30 @@
 import Foundation
 
-struct RateLimitWindow: Sendable {
+struct RateLimitWindow: Sendable, Equatable {
     let usedPercentage: Double
     let resetsAt: Date?
+
+    /// The figure belongs to a window that is already over.
+    func isOver(at now: Date) -> Bool {
+        guard let resetsAt else { return false }
+        return resetsAt <= now
+    }
 }
 
 /// A weekly window scoped to one model bucket (e.g. Fable), labelled by the server.
-struct ModelScopedWindow: Sendable, Identifiable {
+struct ModelScopedWindow: Sendable, Equatable, Identifiable {
     let displayName: String
-    let usedPercentage: Double
-    let resetsAt: Date?
+    let window: RateLimitWindow
 
+    var usedPercentage: Double { window.usedPercentage }
+    var resetsAt: Date? { window.resetsAt }
     var id: String { displayName }
 }
 
-struct RateLimitData: Sendable {
-    /// nil when the source reported no such window, or its reset time has already passed —
-    /// both mean "unknown", which must not read as 0%.
+/// One reading of the data file. It holds what the source reported, whatever the time is now;
+/// `display(at:staleThreshold:)` turns it into what to show.
+struct RateLimitData: Sendable, Equatable {
+    /// nil when the source reported no such window.
     let fiveHour: RateLimitWindow?
     let sevenDay: RateLimitWindow?
     let modelScoped: [ModelScopedWindow]
@@ -24,17 +32,37 @@ struct RateLimitData: Sendable {
     /// otherwise the data file's modification time.
     let fetchedAt: Date
 
-    static let empty = RateLimitData(
+    func display(at now: Date, staleThreshold: Double) -> UsageDisplay {
+        UsageDisplay(
+            hasData: true,
+            isStale: now.timeIntervalSince(fetchedAt) > staleThreshold,
+            fiveHour: fiveHour.flatMap { $0.isOver(at: now) ? nil : $0 },
+            sevenDay: sevenDay.flatMap { $0.isOver(at: now) ? nil : $0 },
+            modelScoped: modelScoped.filter { !$0.window.isOver(at: now) }
+        )
+    }
+}
+
+/// Everything about the usage that the bar and the popup show. Two equal values look the same, so
+/// a new one is worth a redraw only when it differs.
+struct UsageDisplay: Sendable, Equatable {
+    /// false until the data file has been read once.
+    let hasData: Bool
+    let isStale: Bool
+    /// nil when the source reported no such window, or its reset time has already passed —
+    /// both mean "unknown", which must not read as 0%.
+    let fiveHour: RateLimitWindow?
+    let sevenDay: RateLimitWindow?
+    /// Windows whose reset time has passed are left out.
+    let modelScoped: [ModelScopedWindow]
+
+    static let empty = UsageDisplay(
+        hasData: false,
+        isStale: false,
         fiveHour: nil,
         sevenDay: nil,
-        modelScoped: [],
-        fetchedAt: .distantPast
+        modelScoped: []
     )
-
-    func isStale(threshold: Double) -> Bool {
-        guard fetchedAt != .distantPast else { return false }
-        return Date().timeIntervalSince(fetchedAt) > threshold
-    }
 }
 
 enum RateLimitReader {
@@ -46,7 +74,7 @@ enum RateLimitReader {
         return parse(data, fallbackFetchedAt: modifiedAt ?? Date())
     }
 
-    static func parse(_ data: Data, fallbackFetchedAt: Date, now: Date = Date()) -> RateLimitData? {
+    static func parse(_ data: Data, fallbackFetchedAt: Date) -> RateLimitData? {
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let rateLimits = json["rate_limits"] as? [String: Any]
         else {
@@ -54,50 +82,40 @@ enum RateLimitReader {
         }
 
         return RateLimitData(
-            fiveHour: parseWindow(rateLimits["five_hour"], now: now),
-            sevenDay: parseWindow(rateLimits["seven_day"], now: now),
-            modelScoped: parseModelScoped(rateLimits["model_scoped"], now: now),
+            fiveHour: parseWindow(rateLimits["five_hour"]),
+            sevenDay: parseWindow(rateLimits["seven_day"]),
+            modelScoped: parseModelScoped(rateLimits["model_scoped"]),
             fetchedAt: parseDate(rateLimits["fetched_at"] as? String) ?? fallbackFetchedAt
         )
     }
 
-    /// nil for a missing or null window, one without a usage figure, or one whose reset time
-    /// has passed: the figure belongs to a window that is already over.
-    private static func parseWindow(_ value: Any?, now: Date) -> RateLimitWindow? {
+    /// nil for a missing or null window, or one without a usage figure.
+    private static func parseWindow(_ value: Any?) -> RateLimitWindow? {
         guard let dict = value as? [String: Any],
               let usedPercentage = dict["used_percentage"] as? Double
         else {
             return nil
         }
-        let resetsAt = parseDate(dict["resets_at"] as? String)
-        if let resetsAt, resetsAt <= now {
-            return nil
-        }
-        return RateLimitWindow(usedPercentage: usedPercentage, resetsAt: resetsAt)
+        return RateLimitWindow(
+            usedPercentage: usedPercentage,
+            resetsAt: parseDate(dict["resets_at"] as? String)
+        )
     }
 
     /// Per-model weekly windows. Additive — absent for accounts the server emits none for.
-    /// Entries without a usage figure, or whose reset time has passed, are dropped.
-    private static func parseModelScoped(_ value: Any?, now: Date) -> [ModelScopedWindow] {
+    /// Entries without a usage figure are dropped.
+    private static func parseModelScoped(_ value: Any?) -> [ModelScopedWindow] {
         guard let entries = value as? [[String: Any]] else {
             return []
         }
 
         return entries.compactMap { entry in
             guard let displayName = entry["display_name"] as? String, !displayName.isEmpty,
-                  let usedPercentage = entry["used_percentage"] as? Double
+                  let window = parseWindow(entry)
             else {
                 return nil
             }
-            let resetsAt = parseDate(entry["resets_at"] as? String)
-            if let resetsAt, resetsAt <= now {
-                return nil
-            }
-            return ModelScopedWindow(
-                displayName: displayName,
-                usedPercentage: usedPercentage,
-                resetsAt: resetsAt
-            )
+            return ModelScopedWindow(displayName: displayName, window: window)
         }
     }
 
