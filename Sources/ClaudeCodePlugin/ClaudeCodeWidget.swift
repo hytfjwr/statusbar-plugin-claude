@@ -15,6 +15,7 @@ public final class ClaudeCodeWidget: StatusBarWidget {
     /// `refresh` does that only when the value differs.
     private(set) var display: UsageDisplay = .empty
     @ObservationIgnored private var reading: RateLimitData?
+    @ObservationIgnored private var file = RateLimitFile()
     private var popupPanel: PopupPanel?
     private var timer: AnyCancellable?
     /// Highest level already toasted for the 5h window that resets at `toastedWindowResetsAt`.
@@ -60,7 +61,7 @@ public final class ClaudeCodeWidget: StatusBarWidget {
     /// Runs on every timer tick. Time alone also changes the display — the reading goes stale, a
     /// window passes its reset time — so it is worked out each time, not only for a new reading.
     func refresh(now: Date = Date()) {
-        if let newReading = RateLimitReader.read(from: settings.resolvedDataFilePath) {
+        if let newReading = file.readIfChanged(at: settings.resolvedDataFilePath) {
             reading = newReading
         }
         if let newDisplay = reading?.display(at: now, staleThreshold: settings.staleThreshold),

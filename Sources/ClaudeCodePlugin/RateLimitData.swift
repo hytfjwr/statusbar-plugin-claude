@@ -65,15 +65,50 @@ struct UsageDisplay: Sendable, Equatable {
     )
 }
 
-enum RateLimitReader {
-    static func read(from path: String) -> RateLimitData? {
-        guard let data = FileManager.default.contents(atPath: path) else {
-            return nil
+/// Reads the data file, skipping one that has not changed since the last read.
+@MainActor
+struct RateLimitFile {
+    /// Identifies the contents of a file without reading them. The status line script moves a new
+    /// file over the old one, so the file number changes even within one modification time.
+    private struct Version: Equatable {
+        let path: String
+        let fileNumber: UInt64
+        let size: Int64
+        let modifiedSeconds: Int
+        let modifiedNanoseconds: Int
+
+        init?(path: String) {
+            var info = stat()
+            guard stat(path, &info) == 0 else { return nil }
+            self.path = path
+            fileNumber = info.st_ino
+            size = info.st_size
+            modifiedSeconds = info.st_mtimespec.tv_sec
+            modifiedNanoseconds = info.st_mtimespec.tv_nsec
         }
-        let modifiedAt = (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date
-        return parse(data, fallbackFetchedAt: modifiedAt ?? Date())
+
+        var modifiedAt: Date {
+            Date(timeIntervalSince1970: Double(modifiedSeconds) + Double(modifiedNanoseconds) / 1e9)
+        }
     }
 
+    private var lastRead: Version?
+
+    /// nil when there is nothing new: the file is unchanged, missing, or not valid.
+    mutating func readIfChanged(at path: String) -> RateLimitData? {
+        // Taken before reading: a file replaced in between is then read again next time.
+        guard let version = Version(path: path), version != lastRead,
+              let data = FileManager.default.contents(atPath: path)
+        else {
+            return nil
+        }
+        lastRead = version
+        return RateLimitReader.parse(data, fallbackFetchedAt: version.modifiedAt)
+    }
+}
+
+@MainActor
+enum RateLimitReader {
     static func parse(_ data: Data, fallbackFetchedAt: Date) -> RateLimitData? {
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let rateLimits = json["rate_limits"] as? [String: Any]
@@ -119,17 +154,19 @@ enum RateLimitReader {
         }
     }
 
+    private static let fractionalSeconds = dateFormatter([.withInternetDateTime, .withFractionalSeconds])
+    private static let wholeSeconds = dateFormatter([.withInternetDateTime])
+
+    private static func dateFormatter(_ options: ISO8601DateFormatter.Options) -> ISO8601DateFormatter {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = options
+        return formatter
+    }
+
     private static func parseDate(_ value: String?) -> Date? {
         guard let value else { return nil }
 
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = formatter.date(from: value) {
-            return date
-        }
-
-        formatter.formatOptions = [.withInternetDateTime]
-        if let date = formatter.date(from: value) {
+        if let date = fractionalSeconds.date(from: value) ?? wholeSeconds.date(from: value) {
             return date
         }
 
@@ -140,6 +177,6 @@ enum RateLimitReader {
         else {
             return nil
         }
-        return formatter.date(from: value.replacingCharacters(in: dot..<fractionEnd, with: ""))
+        return wholeSeconds.date(from: value.replacingCharacters(in: dot..<fractionEnd, with: ""))
     }
 }
