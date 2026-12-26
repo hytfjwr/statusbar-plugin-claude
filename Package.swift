@@ -17,5 +17,12 @@ let package = Package(
                 .product(name: "StatusBarKit", package: "StatusBarKit"),
             ]
         ),
+        .testTarget(
+            name: "ClaudeCodePluginTests",
+            dependencies: [
+                "ClaudeCodePlugin",
+                .product(name: "StatusBarKit", package: "StatusBarKit"),
+            ]
+        ),
     ]
 )

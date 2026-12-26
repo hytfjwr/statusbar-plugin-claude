@@ -11,7 +11,10 @@ public final class ClaudeCodeWidget: StatusBarWidget {
     public let sfSymbolName = "sparkle"
     public let preferredSettingsSize: CGSize? = CGSize(width: 420, height: 820)
 
-    private var data: RateLimitData = .empty
+    /// What the bar and the popup show. Assigning it redraws the bar on every screen, so
+    /// `refresh` does that only when the value differs.
+    private(set) var display: UsageDisplay = .empty
+    @ObservationIgnored private var reading: RateLimitData?
     private var popupPanel: PopupPanel?
     private var timer: AnyCancellable?
     /// Highest level already toasted for the 5h window that resets at `toastedWindowResetsAt`.
@@ -54,11 +57,17 @@ public final class ClaudeCodeWidget: StatusBarWidget {
 
     // MARK: - Private
 
-    private func refresh() {
-        if let newData = RateLimitReader.read(from: settings.resolvedDataFilePath) {
-            data = newData
-            checkToastThresholds()
+    /// Runs on every timer tick. Time alone also changes the display — the reading goes stale, a
+    /// window passes its reset time — so it is worked out each time, not only for a new reading.
+    func refresh(now: Date = Date()) {
+        if let newReading = RateLimitReader.read(from: settings.resolvedDataFilePath) {
+            reading = newReading
         }
+        if let newDisplay = reading?.display(at: now, staleThreshold: settings.staleThreshold),
+           newDisplay != display {
+            display = newDisplay
+        }
+        checkToastThresholds()
         if popupPanel?.isVisible == true {
             popupPanel?.updateContent(makePopupContent())
             popupPanel?.resizeToFitContent()
@@ -98,24 +107,24 @@ public final class ClaudeCodeWidget: StatusBarWidget {
 
     @ViewBuilder
     private var barUsageText: some View {
-        let isStale = data.isStale(threshold: settings.staleThreshold)
+        let isStale = display.isStale
         let font = Font.system(size: 10, weight: .medium, design: .monospaced)
         let mode = settings.barDisplayMode
 
         switch mode {
         case "5h":
-            barPercentText(data.fiveHour, unit: "%", isStale: isStale, font: font)
+            barPercentText(display.fiveHour, unit: "%", isStale: isStale, font: font)
         case "7d":
-            barPercentText(data.sevenDay, unit: "%", isStale: isStale, font: font)
+            barPercentText(display.sevenDay, unit: "%", isStale: isStale, font: font)
         case "both":
-            barPercentText(data.fiveHour, unit: "", isStale: isStale, font: font)
+            barPercentText(display.fiveHour, unit: "", isStale: isStale, font: font)
             Text("/")
                 .font(.system(size: 9, weight: .regular))
                 .foregroundStyle(Theme.secondary)
-            barPercentText(data.sevenDay, unit: "", isStale: isStale, font: font)
+            barPercentText(display.sevenDay, unit: "", isStale: isStale, font: font)
         case "model":
             // Resolved up front: the ForEach closure escapes, and this widget is a class.
-            let entries = data.modelScoped.map { window in
+            let entries = display.modelScoped.map { window in
                 (
                     text: formatPercentage(window.usedPercentage),
                     color: isStale ? Theme.secondary : colorForPercentage(window.usedPercentage)
@@ -157,7 +166,7 @@ public final class ClaudeCodeWidget: StatusBarWidget {
     }
 
     private var barIconColor: Color {
-        guard let fiveHour = data.fiveHour, !data.isStale(threshold: settings.staleThreshold) else {
+        guard let fiveHour = display.fiveHour, !display.isStale else {
             return Theme.secondary
         }
         return colorForPercentage(fiveHour.usedPercentage)
@@ -175,14 +184,14 @@ public final class ClaudeCodeWidget: StatusBarWidget {
 
     /// Treat the current reading as already announced, so editing a threshold does not toast.
     private func acknowledgeCurrentLevel() {
-        guard let window = data.fiveHour else { return }
+        guard let window = display.fiveHour else { return }
         toastedWindowResetsAt = window.resetsAt
         toastedLevel = toastAlertLevel(for: window.usedPercentage)
     }
 
     private func checkToastThresholds() {
         // A stale reading was either announced while it was fresh, or is too old to act on.
-        guard let window = data.fiveHour, !data.isStale(threshold: settings.staleThreshold) else {
+        guard let window = display.fiveHour, !display.isStale else {
             return
         }
 
@@ -248,12 +257,11 @@ public final class ClaudeCodeWidget: StatusBarWidget {
 
     private func makePopupContent() -> some View {
         ClaudeCodePopupContent(
-            data: data,
+            display: display,
             warningThreshold: settings.warningThreshold,
             criticalThreshold: settings.criticalThreshold,
             warningColor: settings.warningColor,
-            criticalColor: settings.criticalColor,
-            staleThreshold: settings.staleThreshold
+            criticalColor: settings.criticalColor
         )
     }
 }
@@ -273,12 +281,11 @@ private enum ToastAlertLevel: Int, Comparable {
 // MARK: - Popup Content
 
 private struct ClaudeCodePopupContent: View {
-    let data: RateLimitData
+    let display: UsageDisplay
     let warningThreshold: Double
     let criticalThreshold: Double
     let warningColor: Color
     let criticalColor: Color
-    let staleThreshold: Double
 
     var body: some View {
         VStack(spacing: 0) {
@@ -290,7 +297,7 @@ private struct ClaudeCodePopupContent: View {
                     .font(.system(size: 11, weight: .semibold, design: .default))
                     .foregroundStyle(Theme.secondary)
                 Spacer()
-                if data.isStale(threshold: staleThreshold) {
+                if display.isStale {
                     PopupStatusBadge("Stale", color: .orange)
                 }
             }
@@ -298,7 +305,7 @@ private struct ClaudeCodePopupContent: View {
             .padding(.top, 12)
             .padding(.bottom, 8)
 
-            if data.fetchedAt == .distantPast {
+            if !display.hasData {
                 PopupEmptyState(
                     icon: "exclamationmark.triangle",
                     message: "No rate limit data found.\nConfigure Claude Code statusline."
@@ -309,8 +316,8 @@ private struct ClaudeCodePopupContent: View {
                     UsageCard(
                         title: "Session (5h)",
                         icon: "bolt.fill",
-                        percentage: data.fiveHour?.usedPercentage,
-                        resetsAt: data.fiveHour?.resetsAt,
+                        percentage: display.fiveHour?.usedPercentage,
+                        resetsAt: display.fiveHour?.resetsAt,
                         warningThreshold: warningThreshold,
                         criticalThreshold: criticalThreshold,
                         warningColor: warningColor,
@@ -320,15 +327,15 @@ private struct ClaudeCodePopupContent: View {
                     UsageCard(
                         title: "Weekly (7d)",
                         icon: "calendar",
-                        percentage: data.sevenDay?.usedPercentage,
-                        resetsAt: data.sevenDay?.resetsAt,
+                        percentage: display.sevenDay?.usedPercentage,
+                        resetsAt: display.sevenDay?.resetsAt,
                         warningThreshold: warningThreshold,
                         criticalThreshold: criticalThreshold,
                         warningColor: warningColor,
                         criticalColor: criticalColor
                     )
 
-                    ForEach(data.modelScoped) { window in
+                    ForEach(display.modelScoped) { window in
                         UsageCard(
                             title: "\(window.displayName) (7d)",
                             icon: "cpu",
